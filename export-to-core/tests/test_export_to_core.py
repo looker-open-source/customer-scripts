@@ -364,6 +364,66 @@ class LookerExportUnitTest(unittest.TestCase):
         self.assertEqual(exp.preflight_pass_count, 1)
         self.assertEqual(exp.preflight_fail_count, 0)
 
+  def test_absent_setting_table_skips_setting_filter_and_log(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      # 1. mysqldump path
+      exp_dump = self.exp.LookerExporter(backup_arg=os.path.join(tmpdir, 'b1'))
+      exp_dump.db_name = 'looker'
+      exp_dump.dumped_tables = ['event']
+      exp_dump.setting_table_name = ''
+      os.makedirs(exp_dump.mysql_stage_dir, exist_ok=True)
+      dump_cmds: list[list[str]] = []
+
+      def _fake_dump_subproc(cmd, **_kwargs):
+        dump_cmds.append(list(cmd))
+        return 0
+
+      with (
+          mock.patch.object(
+              subprocess,
+              'run',
+              return_value=subprocess.CompletedProcess(
+                  ['mysqldump', '--help'], 0, stdout=''
+              ),
+          ),
+          mock.patch.object(
+              exp_dump, '_run_tracked_subprocess', side_effect=_fake_dump_subproc
+          ),
+          mock.patch.object(exp_dump, 'log_debug') as mock_dump_debug,
+      ):
+        exp_dump.export_database_with_mysqldump()
+      self.assertEqual(len(dump_cmds), 1)
+      self.assertFalse(any(a.startswith('--where=') for a in dump_cmds[0]))
+      dump_debug_msgs = [c.args[0] for c in mock_dump_debug.call_args_list]
+      self.assertFalse(any('plus filtered' in m for m in dump_debug_msgs))
+
+      # 2. mydumper path
+      exp_myd = self.exp.LookerExporter(backup_arg=os.path.join(tmpdir, 'b2'))
+      exp_myd.db_name = 'looker'
+      exp_myd.dumped_tables = ['event']
+      exp_myd.setting_table_name = ''
+      os.makedirs(exp_myd.mysql_stage_dir, exist_ok=True)
+      captured_cnf: list[str] = []
+
+      def _fake_myd_subproc(cmd, **_kwargs):
+        cnf_arg = [a for a in cmd if a.startswith('--defaults-extra-file=')][0]
+        with open(cnf_arg.split('=', 1)[1], encoding='utf-8') as cf:
+          captured_cnf.append(cf.read())
+        return 0
+
+      with (
+          mock.patch.object(
+              exp_myd, '_run_tracked_subprocess', side_effect=_fake_myd_subproc
+          ),
+          mock.patch.object(exp_myd, '_normalize_mydumper_schema_files'),
+          mock.patch.object(exp_myd, 'log_debug') as mock_myd_debug,
+      ):
+        exp_myd.export_database_with_mydumper()
+      self.assertEqual(len(captured_cnf), 1)
+      self.assertNotIn('[`looker`.`setting`]', captured_cnf[0])
+      myd_debug_msgs = [c.args[0] for c in mock_myd_debug.call_args_list]
+      self.assertFalse(any('plus filtered' in m for m in myd_debug_msgs))
+
   def test_validate_pigz_flags_threads_and_fallback(self):
     with tempfile.TemporaryDirectory() as tmpdir:
       for attr, bad_vals in (
@@ -774,17 +834,18 @@ class LookerExportIntegrationTest(unittest.TestCase):
             repo_dir,
             'config',
             'core.sshCommand',
-            f'ssh -i {onprem}/deploy_keys/sales/id_rsa.bak',
+            f'{onprem}/deploy_keys/sales/git_ssh',
         ],
         check=True,
     )
-    key_bak = os.path.join(onprem, 'deploy_keys', 'sales', 'id_rsa.bak')
-    with open(key_bak, 'w', encoding='utf-8') as f:
+    key_rsa = os.path.join(onprem, 'deploy_keys', 'sales', 'id_rsa')
+    with open(key_rsa, 'w', encoding='utf-8') as f:
       f.write('FAKE_PRIVATE_KEY\n')
     git_ssh = os.path.join(onprem, 'deploy_keys', 'sales', 'git_ssh')
     with open(git_ssh, 'w', encoding='utf-8') as f:
       f.write(
-          f'#!/bin/sh\nexec ssh -i {onprem}/deploy_keys/sales/id_rsa.bak "$@"\n'
+          '#!/bin/sh\n'
+          f'exec ssh -o IdentityFile={onprem}/deploy_keys/sales/id_rsa "$@"\n'
       )
     with open(
         os.path.join(repo_dir, '.git', 'index.lock'), 'w', encoding='utf-8'
@@ -1208,7 +1269,7 @@ class LookerExportIntegrationTest(unittest.TestCase):
       self.assertEqual(hooks_path, '/dev/null')
       self.assertEqual(origin_url, '../../bare_models/sales.git')
       self.assertEqual(
-          ssh_cmd, f"ssh -i {fx['onprem']}/deploy_keys/sales/id_rsa.bak"
+          ssh_cmd, f"{fx['onprem']}/deploy_keys/sales/git_ssh"
       )
       with open(
           os.path.join(
@@ -1218,18 +1279,11 @@ class LookerExportIntegrationTest(unittest.TestCase):
       ) as gs_file:
         git_ssh_text = gs_file.read()
       self.assertIn(
-          f"{fx['onprem']}/deploy_keys/sales/id_rsa.bak", git_ssh_text
+          f"{fx['onprem']}/deploy_keys/sales/id_rsa", git_ssh_text
       )
       self.assertNotIn('/looker_data/modelshare', git_ssh_text)
       self.assertTrue(
           os.path.isfile(
-              os.path.join(
-                  extract_fs, 'modelshare', 'deploy_keys', 'sales', 'id_rsa.bak'
-              )
-          )
-      )
-      self.assertFalse(
-          os.path.exists(
               os.path.join(
                   extract_fs, 'modelshare', 'deploy_keys', 'sales', 'id_rsa'
               )

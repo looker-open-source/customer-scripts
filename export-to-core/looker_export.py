@@ -2243,12 +2243,16 @@ class LookerExporter:
   def export_database_with_mysqldump(self) -> None:
     """Dumps database using single-threaded mysqldump into staging_mysql."""
     out_sql = os.path.join(self.mysql_stage_dir, 'looker')
-    setting_tbl = self.setting_table_name or SETTING_DB_TABLE
+    setting_summary = (
+        f", plus filtered '{self.setting_table_name}'"
+        if self.setting_table_name
+        else ''
+    )
     self.log_debug(
         f"Dumping database '{self.db_name}' with mysqldump "
         f'({len(self.dumped_tables)} data table(s), '
-        f'{len(self.schema_only_tables_existing)} schema-only table(s), '
-        f"plus filtered '{setting_tbl}') to '{out_sql}'..."
+        f'{len(self.schema_only_tables_existing)} schema-only table(s)'
+        f"{setting_summary}) to '{out_sql}'..."
     )
 
     dump_base_flags = [
@@ -2373,12 +2377,16 @@ class LookerExporter:
 
   def export_database_with_mydumper(self) -> None:
     """Dumps database in parallel using mydumper + zstd into staging_mysql."""
-    setting_tbl = self.setting_table_name or SETTING_DB_TABLE
+    setting_summary = (
+        f", plus filtered '{self.setting_table_name}'"
+        if self.setting_table_name
+        else ''
+    )
     self.log_debug(
         f"Dumping database '{self.db_name}' with mydumper "
         f'({len(self.dumped_tables)} data table(s), '
-        f'{len(self.schema_only_tables_existing)} schema-only table(s), '
-        f"plus filtered '{setting_tbl}') to '{self.mysql_stage_dir}'..."
+        f'{len(self.schema_only_tables_existing)} schema-only table(s)'
+        f"{setting_summary}) to '{self.mysql_stage_dir}'..."
     )
 
     where_cnf = os.path.join(self.intermediate_dir, 'mydumper_where.cnf')
@@ -2393,10 +2401,11 @@ class LookerExporter:
       # backtick-quoted [`<database>`.`<table>`] section headers.
       for tbl in SCHEMA_ONLY_DB_TABLES:
         cnf_file.write(f'[`{self.db_name}`.`{tbl}`]\nwhere = 1=0\n\n')
-      cnf_file.write(
-          f'[`{self.db_name}`.`{setting_tbl}`]\n'
-          f'where = {SETTING_WHERE_CLAUSE}\n\n'
-      )
+      if self.setting_table_name:
+        cnf_file.write(
+            f'[`{self.db_name}`.`{self.setting_table_name}`]\n'
+            f'where = {SETTING_WHERE_CLAUSE}\n\n'
+        )
 
     excl_list = list(EXCLUDED_DB_TABLES)
     if self.exclude_marketplace == 'true':
