@@ -424,6 +424,18 @@ class LookerExportUnitTest(unittest.TestCase):
       myd_debug_msgs = [c.args[0] for c in mock_myd_debug.call_args_list]
       self.assertFalse(any('plus filtered' in m for m in myd_debug_msgs))
 
+      # 3. Validation summary log
+      exp_sum = self.exp.LookerExporter(backup_arg=os.path.join(tmpdir, 'b3'))
+      exp_sum.dumped_tables = ['event']
+      exp_sum.setting_table_name = ''
+      exp_sum.auto_confirm = 'true'
+      exp_sum.preflight_fail_count = 0
+      exp_sum.preflight_warn_count = 0
+      with mock.patch.object(exp_sum, 'log_info') as mock_sum_info:
+        exp_sum.print_validation_summary_and_confirm()
+      sum_info_msgs = [c.args[0] for c in mock_sum_info.call_args_list]
+      self.assertFalse(any('plus filtered' in m for m in sum_info_msgs))
+
   def test_validate_pigz_flags_threads_and_fallback(self):
     with tempfile.TemporaryDirectory() as tmpdir:
       for attr, bad_vals in (
@@ -1008,10 +1020,6 @@ class LookerExportIntegrationTest(unittest.TestCase):
           '    ("setting", 4096),\n'
           '  ]:\n'
           '    print(f"{row[0]}\\t{row[1]}")\n'
-          'elif "crypt_canary_gcm" in query:\n'
-          '  print("\'canary_cipher_val\'")\n'
-          'elif "closed_system" in query:\n'
-          '  print("\'true\'")\n'
           'elif "`node`" in query:\n'
           '  print("3")\n'
       )

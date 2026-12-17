@@ -2159,11 +2159,16 @@ class LookerExporter:
     self.log_info(f'  Warnings                : {self.preflight_warn_count}')
     self.log_info(f'  Failures                : {self.preflight_fail_count}')
     self.log_info(f'  Detected Looker Version : {self.detected_looker_version}')
+    setting_summary = (
+        f", plus filtered '{self.setting_table_name}'"
+        if self.setting_table_name
+        else ''
+    )
     self.log_info(
         f'  Database Tables         : {len(self.dumped_tables)} to dump '
         f'({self.estimated_db_kb} KB), {len(self.excluded_tables)} excluded, '
-        f'{len(self.schema_only_tables_existing)} schema-only, '
-        f"plus filtered '{SETTING_DB_TABLE}'"
+        f'{len(self.schema_only_tables_existing)} schema-only'
+        f'{setting_summary}'
     )
     if self.export_instance_infra == 'true':
       self.log_info(
