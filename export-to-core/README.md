@@ -11,11 +11,11 @@ For the complete migration workflow, see the official Google Cloud documentation
 
 The export tooling consists of one unified export script and one optional pre-migration diagnostic script:
 
-1. **`looker_export.py` (Unified Export & Encryption Script — Required)**: Orchestrates pre-flight validation, database extraction, LookML/Git repository normalization, Cloud KMS key wrapping, and Tink Streaming AEAD encryption:
+1. **`looker_export.py` (Unified Export & Encryption Script — Required)**: Orchestrates pre-flight validation, database extraction, Looker file system staging, Cloud KMS key wrapping, and Tink Streaming AEAD encryption:
    - Validates system prerequisites, CLI tools, Cloud KMS permissions, free disk space (`1.5x` peak staging space), and database version (`MySQL >= 8.0` or `MariaDB >= 10.4`).
    - Verifies that `LOOKER_MASTER_KEY` unwraps the active Key-Encryption-Key (KEK) in the Looker `encryption_key` database table via RFC 3394 AES Key Unwrap.
-   - Extracts your Looker backend database in a read-only, non-locking fashion using either **single-threaded (`mysqldump`)** or high-performance **multi-threaded (`mydumper` + `zstd`)** export mode, including schema/collation normalization (`utf8mb4_general_ci` and `BIGINT(19)` compatibility), schema-only export of `oauth_user_state`, optional schedule disabling (`DISABLE_SCHEDULED_PLANS`), and selective `setting` migration (`crypt_canary_gcm` and `closed_system`).
-   - Stages production subdirectories from your Looker file system root path (`models`, `bare_models`, `deploy_keys`, `git_hooks`, `models-self-service`, `models-user-looker`, `remote_dependencies`, and `.persistent_store`) and normalizes Git repository and SSH configurations for `/looker_data/modelshare` in Looker (Google Cloud core).
+   - Extracts your Looker backend database in a read-only, non-locking fashion using either **single-threaded (`mysqldump`)** or high-performance **multi-threaded (`mydumper` + `zstd`)** export mode, including MariaDB dump compatibility cleanup, schema-only export of `oauth_user_state`, optional schedule disabling (`DISABLE_SCHEDULED_PLANS`), and selective `setting` migration (`crypt_canary_gcm` and `closed_system`). SQL collation (`utf8mb4_general_ci`), `BIGINT(19)`, and target `setting` preservation DML updates are applied server-side during Looker (Google Cloud core) import.
+   - Stages production subdirectories from your Looker file system root path (`models`, `bare_models`, `deploy_keys`, `git_hooks`, `models-self-service`, `models-user-looker`, `remote_dependencies`, and `.persistent_store`) and prunes symlinks and transient Git lock files (Git repository and SSH path normalization is applied server-side during Looker (Google Cloud core) import).
    - Wraps the 32-byte Looker Master Key under Cloud KMS, compresses exported `.tar.gz` archives (`mysql-data` and `fs-data`) in parallel using **`pigz`** (automatically falling back to `gzip` when unavailable), and stream-encrypts them using Tink Streaming AEAD (`AES128_CTR_HMAC_SHA256_1MB`) with Cloud KMS Envelope AEAD handles, producing `final_artifacts/` ready for upload to Cloud Storage and import into Looker (Google Cloud core).
 2. **`collect_looker_diagnostics.py` (Pre-Migration Diagnostics — Optional)**: A read-only standard-library diagnostic utility that inspects your Looker directory structure, disk usage, total database storage footprint (`total_db_bytes`, `total_db_mib`, `total_db_gib`, and estimated `1.5x` staging disk requirement), and per-table MySQL/MariaDB metadata (version, character sets, collations, and sizes sorted largest-first). It makes zero modifications to your instance.
 
@@ -24,7 +24,7 @@ The export tooling consists of one unified export script and one optional pre-mi
 ## Prerequisites
 
 ### 1. System Requirements
-- Linux operating system (for example, Debian, Ubuntu, RHEL, CentOS, or Rocky Linux) with `git >= 2.36`, `tar`, and `pigz` (recommended for parallel `.tar.gz` archive compression; `gzip` is supported as an automatic fallback).
+- Linux operating system (for example, Debian, Ubuntu, RHEL, CentOS, or Rocky Linux) with `tar` and `pigz` (recommended for parallel `.tar.gz` archive compression; `gzip` is supported as an automatic fallback).
 - Python `3.9` or higher.
 - Direct network access to your Looker backend database (`MySQL >= 8.0` or `MariaDB >= 10.4`) and `mysql` client CLI.
 - Free storage space on the target backup volume equal to at least `1.5x` the combined size of your Looker database and LookML directories (plus 64 MB headroom).
@@ -218,7 +218,7 @@ export PIGZ_THREADS="8"            # Optional: parallel pigz threads (default: a
 
 Upon successful completion, `looker_export.py` generates five required files in `${BACKUP_DIR}/final_artifacts/` (plus two optional `export_info` files if you opt in to providing source infrastructure sizing):
 
-- `fs-data`: Tink Streaming AEAD-encrypted `.tar.gz` archive containing normalized LookML Git and Looker file system directories.
+- `fs-data`: Tink Streaming AEAD-encrypted `.tar.gz` archive containing LookML Git and Looker file system directories.
 - `fs-handle`: Cloud KMS envelope-encrypted Tink keyset handle (DEK) for `fs-data`.
 - `mysql-data`: Tink Streaming AEAD-encrypted `.tar.gz` archive containing the Looker database export (`mysqldump` SQL dump or `mydumper` + `zstd` archive).
 - `mysql-handle`: Cloud KMS envelope-encrypted Tink keyset handle (DEK) for `mysql-data`.

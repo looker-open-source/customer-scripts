@@ -7,13 +7,14 @@
 
 """Unified Looker Customer-Hosted to Looker Core Migration Export Script.
 
-Combines pre-flight environment/database/filesystem/Git validation,
+Combines pre-flight environment, database, and filesystem validation,
 single-threaded (mysqldump) and multi-threaded (mydumper + zstd) database
-extraction, client-side SQL collation/BIGINT/setting normalization, Looker
-filesystem staging and Git repository path normalization, multi-threaded (pigz)
-archive compression, RFC 3394 AES Key Unwrap verification, Cloud KMS root key
+extraction, Looker filesystem staging, multi-threaded (pigz) archive
+compression, RFC 3394 AES Key Unwrap verification, Cloud KMS root key
 encryption, and Tink Streaming AEAD (AES128_CTR_HMAC_SHA256_1MB) artifact
-encryption in a single Python 3 script.
+encryption in a single Python 3 script. Git repository path normalization and
+SQL collation, BIGINT(19), and target setting updates are performed server-side
+during Looker (Google Cloud core) import.
 """
 
 from __future__ import annotations
@@ -63,8 +64,6 @@ os.umask(0o077)
 # ------------------------------------------------------------------------------
 # Constants
 # ------------------------------------------------------------------------------
-TARGET_LOOKER_CORE_DIR = '/looker_data/modelshare'
-
 FS_DATA_FILE = 'fs-data'
 FS_HANDLE_FILE = 'fs-handle'
 MYSQL_DATA_FILE = 'mysql-data'
@@ -138,36 +137,7 @@ SCHEMA_ONLY_DB_TABLES = ('oauth_user_state',)
 SETTING_DB_TABLE = 'setting'
 SETTING_WHERE_CLAUSE = "`key` IN ('crypt_canary_gcm', 'closed_system')"
 
-BIGINT_PATCH_ORDER = (
-    'event',
-    'event_attribute',
-    'history',
-    'query_metrics',
-    'pdt_event_log',
-)
-BIGINT_PATCH_SQL: Mapping[str, str] = {
-    'event': (
-        'ALTER TABLE `event` MODIFY `id` BIGINT(19) NOT NULL AUTO_INCREMENT;'
-    ),
-    'history': (
-        'ALTER TABLE `history` MODIFY `id` BIGINT(19) NOT NULL AUTO_INCREMENT;'
-    ),
-    'event_attribute': (
-        'ALTER TABLE `event_attribute` '
-        'MODIFY `id` BIGINT(19) NOT NULL AUTO_INCREMENT, '
-        'MODIFY `event_id` BIGINT(19) DEFAULT NULL;'
-    ),
-    'query_metrics': (
-        'ALTER TABLE `query_metrics` '
-        'MODIFY `history_id` BIGINT(19) DEFAULT NULL;'
-    ),
-    'pdt_event_log': (
-        'ALTER TABLE `pdt_event_log` '
-        'MODIFY `id` BIGINT(19) NOT NULL AUTO_INCREMENT;'
-    ),
-}
-
-COMMON_REQUIRED_CLI_TOOLS = ('git', 'mysql', 'tar')
+COMMON_REQUIRED_CLI_TOOLS = ('mysql', 'tar')
 MYSQLDUMP_REQUIRED_CLI_TOOLS = (*COMMON_REQUIRED_CLI_TOOLS, 'mysqldump')
 MYDUMPER_REQUIRED_CLI_TOOLS = (*COMMON_REQUIRED_CLI_TOOLS, 'mydumper', 'zstd')
 
@@ -181,24 +151,8 @@ _CRYPTO_SUBCOMMANDS = frozenset({
 
 _VERSION_REGEX = re.compile(r'(\d+\.\d+(?:\.\d+)?)')
 _MARIADB_SANDBOX_LINE = re.compile(
-    r'^/\*M?!999999\\- enable the sandbox mode \*/\r?\n?$'
+    r'^/\*M?!999999\\- enable the sandbox mode \*/[ \t]*\r?\n?$'
 )
-_DEPLOY_KEYS_PATH_RE = re.compile(
-    r'(^|[\s="\'])(?:file://)?/[^\s"\':]*/(deploy_keys)/',
-    re.MULTILINE,
-)
-_SHARED_SUBDIRS_PATH_RE = re.compile(
-    r'(^|[\s="\'])(?:file://)?/[^\s"\':]*/('
-    r'bare_models|git_hooks|models-self-service|'
-    r'models-user-[A-Za-z0-9_-]+|remote_dependencies)/',
-    re.MULTILINE,
-)
-_MODELS_PATH_RE = re.compile(
-    r'(^|[\s="\'])(?:file://)?/[^\s"\':]*/(models)/',
-    re.MULTILINE,
-)
-_ID_RSA_BAK_RE = re.compile(r'/id_rsa\.bak([\s"\']|$)', re.MULTILINE)
-_SCP_STYLE_REMOTE_RE = re.compile(r'^[^/]+@[^:]+:')
 _XMX_RE = re.compile(r'(?:^|\s)-Xmx(\d+)([kKmMgGtT])(?=\s|$)')
 _SENSITIVE_ARG_RE = re.compile(
     r'(?i)(password|passwd|pwd|secret|token|master[_-]?key|credential|key)'
@@ -207,9 +161,9 @@ _SENSITIVE_ARG_RE = re.compile(
 _USAGE_TEXT = """\
 Usage: ./looker_export.py [BACKUP_DIR]
 
-Exports, normalizes, and encrypts a customer-hosted Looker instance's backend
-database, LookML Git filesystem, and root encryption key for migration to
-Looker (Google Cloud core).
+Exports and encrypts a customer-hosted Looker instance's backend database,
+LookML Git filesystem, and root encryption key for migration to Looker
+(Google Cloud core).
 
 Configuration may be supplied via environment variables (interactive prompts
 are used for unset secrets when attached to a terminal):
@@ -571,7 +525,7 @@ def stream_encrypt(
 
 
 # ==============================================================================
-# 2. Pure Version, SQL, INI, & Git Path Helpers
+# 2. Pure Version, SQL, & INI Helpers
 # ==============================================================================
 def parse_version_tuple(version_text: str) -> tuple[str, tuple[int, int, int]]:
   """Extracts a 'major.minor[.patch]' version string and 3-int tuple."""
@@ -657,64 +611,6 @@ def normalize_schema_sql_text(sql_text: str) -> str:
         line.replace('utf8mb4_uca1400_ai_ci', 'utf8mb4_general_ci')
     )
   return ''.join(out_lines)
-
-
-def transform_git_paths_text(
-    text: str, dst_root: str, roots_to_replace: Sequence[str]
-) -> str:
-  """Rewrites Looker Git and SSH absolute paths to dst_root."""
-  clean_dst = dst_root.rstrip('/')
-  cleaned_roots = sorted(
-      {root.rstrip('/') for root in roots_to_replace if root.strip()},
-      key=len,
-      reverse=True,
-  )
-  rewritten = text
-  if cleaned_roots:
-    roots_pattern = '|'.join(re.escape(root) for root in cleaned_roots)
-    root_re = re.compile(rf'(?:file://)?(?:{roots_pattern})/')
-    rewritten = root_re.sub('@__TARGET_ROOT__@/', rewritten)
-
-  rewritten = _DEPLOY_KEYS_PATH_RE.sub(r'\1@__TARGET_ROOT__@/\2/', rewritten)
-  rewritten = _SHARED_SUBDIRS_PATH_RE.sub(
-      r'\1@__TARGET_ROOT__@/\2/', rewritten
-  )
-  rewritten = _MODELS_PATH_RE.sub(r'\1@__TARGET_ROOT__@/\2/', rewritten)
-  rewritten = _ID_RSA_BAK_RE.sub(r'/id_rsa\1', rewritten)
-  return rewritten.replace('@__TARGET_ROOT__@/', f'{clean_dst}/')
-
-
-def _is_git_metadata_file(rel_path: str, file_name: str) -> bool:
-  """Returns True if rel_path is a Git or SSH config/pointer metadata file."""
-  if file_name in (
-      'config',
-      'config.worktree',
-      '.git',
-      'git_ssh',
-      'git_ssh.sh',
-  ):
-    return True
-  parts = rel_path.replace('\\', '/').split('/')
-  if len(parts) >= 3 and parts[-3] == 'worktrees' and file_name == 'gitdir':
-    return True
-  if len(parts) >= 3 and parts[-3:] == ['objects', 'info', 'alternates']:
-    return True
-  return False
-
-
-def _is_unrewritable_foreign_path(token: str) -> bool:
-  """Returns True if token is an absolute path outside Core/system paths."""
-  if not token.startswith('/'):
-    return False
-  allowed_prefixes = (
-      f'{TARGET_LOOKER_CORE_DIR}/',
-      '/bin/',
-      '/usr/',
-      '/sbin/',
-      '/dev/',
-      '/etc/ssh/',
-  )
-  return not token.startswith(allowed_prefixes)
 
 
 def _resolve_env_with_alias(
@@ -947,7 +843,7 @@ class LookerExporter:
     self.dumped_tables: list[str] = []
     self.excluded_tables: list[str] = []
     self.schema_only_tables_existing: list[str] = []
-    self.unrewritable_git_rel_paths: set[str] = set()
+    self.setting_table_name: str = ''
     self._active_procs: list[subprocess.Popen[Any]] = []
     self._cleaned_up = False
 
@@ -1549,25 +1445,6 @@ class LookerExporter:
           f'chunk_rows={self.mydumper_chunk_rows}).',
       )
 
-  def validate_git_version(self) -> None:
-    """Verifies git version >= 2.36.0."""
-    if not shutil.which('git'):
-      return
-    ver_proc = subprocess.run(
-        ['git', '--version'],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
-    ok, ver = check_min_version(ver_proc.stdout or '', '2.36.0')
-    if not ok:
-      self.preflight_fail(
-          'Git Version', f'Git version >= 2.36.0 required (detected {ver}).'
-      )
-    else:
-      self.preflight_pass('Git Version', f'Git version {ver} >= 2.36.0.')
-
   def validate_python_environment(self) -> None:
     """Verifies Python >= 3.9 and required cryptographic modules."""
     py_ver = (
@@ -1745,189 +1622,6 @@ class LookerExporter:
     else:
       self.preflight_pass(
           'Filesystem', 'Source Looker data directory structure verified.'
-      )
-
-  # ============================================================================
-  # Git Pre-Flight Validation & Staged Normalization Helpers
-  # ============================================================================
-  def _git_roots_to_replace(self) -> tuple[str, ...]:
-    """Returns candidate root prefixes replaced during Git path relocation."""
-    return (
-        self.fs_stage_dir,
-        TARGET_LOOKER_CORE_DIR,
-        self.on_prem_real_path,
-        self.on_prem_looker_data_path.rstrip('/'),
-    )
-
-  def _collect_git_metadata_files(
-      self, base_root: str, *, filter_allowed_subdirs: bool
-  ) -> list[str]:
-    """Collects Git/SSH config and worktree pointer files under base_root."""
-    if not base_root or not os.path.isdir(base_root):
-      return []
-    if filter_allowed_subdirs:
-      search_roots = [
-          os.path.join(base_root, sub)
-          for sub in ALLOWED_MODELSHARE_SUBDIRS
-          if os.path.isdir(os.path.join(base_root, sub))
-          and not os.path.islink(os.path.join(base_root, sub))
-      ]
-    else:
-      search_roots = [base_root]
-
-    collected: list[str] = []
-    for start_dir in search_roots:
-      for root, dirs, files in os.walk(start_dir, followlinks=False):
-        if filter_allowed_subdirs and self._is_excluded_marketplace_path(
-            root, base_root
-        ):
-          dirs[:] = []
-          continue
-        dirs[:] = [
-            d_name
-            for d_name in dirs
-            if not os.path.islink(os.path.join(root, d_name))
-            and not (
-                filter_allowed_subdirs
-                and self._is_excluded_marketplace_path(
-                    os.path.join(root, d_name), base_root
-                )
-            )
-        ]
-        for f_name in files:
-          f_full = os.path.join(root, f_name)
-          if os.path.islink(f_full):
-            continue
-          if filter_allowed_subdirs and self._is_excluded_marketplace_path(
-              f_full, base_root
-          ):
-            continue
-          rel_path = os.path.relpath(f_full, base_root)
-          if _is_git_metadata_file(rel_path, f_name):
-            collected.append(f_full)
-    return sorted(collected)
-
-  def _extract_rewritten_git_config_entries(
-      self, cfg_path: str
-  ) -> list[tuple[str, str]]:
-    """Extracts (key, rewritten_value) entries from a Git/SSH metadata file."""
-    base_name = os.path.basename(cfg_path)
-    norm_path = cfg_path.replace('\\', '/')
-    raw_entries: list[tuple[str, str]] = []
-
-    try:
-      with open(
-          cfg_path, 'r', encoding='utf-8', errors='surrogateescape'
-      ) as cfg_file:
-        file_lines = cfg_file.readlines()
-    except OSError:
-      return []
-
-    if base_name in ('git_ssh', 'git_ssh.sh'):
-      for line in file_lines:
-        if not line.lstrip().startswith('#'):
-          raw_entries.append((base_name, line.rstrip('\r\n')))
-    elif '/deploy_keys/' in norm_path and base_name == 'config':
-      for line in file_lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith('#'):
-          continue
-        first_tok = stripped.split()[0].lower()
-        if first_tok in ('identityfile', 'userknownhostsfile'):
-          raw_entries.append((first_tok, stripped))
-    elif base_name in ('config', 'config.worktree') and shutil.which('git'):
-      git_proc = subprocess.run(
-          ['git', 'config', '-f', cfg_path, '--list'],
-          check=False,
-          stdout=subprocess.PIPE,
-          stderr=subprocess.DEVNULL,
-          text=True,
-      )
-      for out_line in (git_proc.stdout or '').splitlines():
-        if '=' not in out_line:
-          continue
-        cfg_key, cfg_val = out_line.split('=', 1)
-        key_lower = cfg_key.lower()
-        is_core_path = key_lower in (
-            'core.sshcommand',
-            'core.hookspath',
-            'core.worktree',
-            'include.path',
-        )
-        is_local_remote = (
-            key_lower.startswith('remote.')
-            and key_lower.endswith('.url')
-            and (cfg_val.startswith('/') or cfg_val.startswith('file://'))
-        )
-        if is_core_path or is_local_remote:
-          raw_entries.append((key_lower, cfg_val))
-    else:
-      for line in file_lines:
-        if not line.lstrip().startswith('#'):
-          raw_entries.append((base_name, line.rstrip('\r\n')))
-
-    roots = self._git_roots_to_replace()
-    return [
-        (
-            entry_key,
-            transform_git_paths_text(entry_val, TARGET_LOOKER_CORE_DIR, roots),
-        )
-        for entry_key, entry_val in raw_entries
-    ]
-
-  def validate_git_config_paths(self) -> None:
-    """Checks source Git/SSH metadata files for unrewritable foreign paths."""
-    if not self.on_prem_real_path or not os.path.isdir(self.on_prem_real_path):
-      return
-    self.unrewritable_git_rel_paths.clear()
-    unrw_count = 0
-    unrw_examples: list[str] = []
-
-    git_files = self._collect_git_metadata_files(
-        self.on_prem_real_path, filter_allowed_subdirs=True
-    )
-    for cfg_path in git_files:
-      for key_name, rewritten_val in self._extract_rewritten_git_config_entries(
-          cfg_path
-      ):
-        if not rewritten_val.strip():
-          continue
-        for raw_token in rewritten_val.split():
-          token = raw_token.split('=', 1)[-1]
-          token = token.replace('"', '').replace("'", '')
-          if token.startswith('file://'):
-            token = token[len('file://') :]
-          if _is_unrewritable_foreign_path(token):
-            unrw_count += 1
-            self.unrewritable_git_rel_paths.add(
-                os.path.relpath(cfg_path, self.on_prem_real_path)
-            )
-            if key_name not in ('git_ssh', 'git_ssh.sh'):
-              if len(unrw_examples) < 5:
-                unrw_examples.append(f'{cfg_path} ({key_name}={token})')
-              self.log_debug(
-                  f'Unrewritable git config path in {cfg_path}: '
-                  f'{key_name}={token}'
-              )
-            else:
-              if len(unrw_examples) < 5:
-                unrw_examples.append(f'{cfg_path} -> {token}')
-              self.log_debug(f'Unrewritable path in {cfg_path}: {token}')
-
-    if unrw_count > 0:
-      joined_examples = ', '.join(unrw_examples)
-      self.preflight_warn(
-          'Git Paths',
-          f'Found {unrw_count} foreign absolute path(s) in Git/SSH configs '
-          f"that cannot be rewritten to '{TARGET_LOOKER_CORE_DIR}' "
-          f'(e.g. {joined_examples}; post-import additional steps may be '
-          'required).',
-      )
-    else:
-      self.preflight_pass(
-          'Git Paths',
-          'All inspected Git and SSH paths are rewritable to '
-          f"'{TARGET_LOOKER_CORE_DIR}'.",
       )
 
   # ============================================================================
@@ -2121,6 +1815,7 @@ class LookerExporter:
     self.dumped_tables = []
     self.excluded_tables = []
     self.schema_only_tables_existing = []
+    self.setting_table_name = ''
     self.estimated_db_kb = 0
 
     excl_set = {tbl.lower() for tbl in EXCLUDED_DB_TABLES}
@@ -2140,7 +1835,6 @@ class LookerExporter:
       )
       return
 
-    setting_found = False
     for line in (query_res.stdout or '').splitlines():
       if not line.strip():
         continue
@@ -2155,7 +1849,7 @@ class LookerExporter:
       elif tbl_lower in schema_only_set:
         self.schema_only_tables_existing.append(tbl)
       elif tbl_lower == SETTING_DB_TABLE.lower():
-        setting_found = True
+        self.setting_table_name = tbl
         self.estimated_db_kb += size_bytes // 1024
       else:
         self.dumped_tables.append(tbl)
@@ -2165,7 +1859,7 @@ class LookerExporter:
         len(self.dumped_tables)
         + len(self.excluded_tables)
         + len(self.schema_only_tables_existing)
-        + (1 if setting_found else 0)
+        + (1 if self.setting_table_name else 0)
     )
     if total_tables == 0:
       self.preflight_fail(
@@ -2173,12 +1867,16 @@ class LookerExporter:
       )
       return
 
+    setting_summary = (
+        f", plus filtered '{self.setting_table_name}'."
+        if self.setting_table_name
+        else '.'
+    )
     self.preflight_pass(
         'Database Tables',
         f'Discovered {len(self.dumped_tables)} table(s) to dump '
         f'({self.estimated_db_kb} KB), {len(self.excluded_tables)} excluded, '
-        f'{len(self.schema_only_tables_existing)} schema-only, '
-        f"plus filtered '{SETTING_DB_TABLE}'.",
+        f'{len(self.schema_only_tables_existing)} schema-only{setting_summary}',
     )
 
   def _detect_host_memory_gb(self) -> float:
@@ -2461,11 +2159,16 @@ class LookerExporter:
     self.log_info(f'  Warnings                : {self.preflight_warn_count}')
     self.log_info(f'  Failures                : {self.preflight_fail_count}')
     self.log_info(f'  Detected Looker Version : {self.detected_looker_version}')
+    setting_summary = (
+        f", plus filtered '{self.setting_table_name}'"
+        if self.setting_table_name
+        else ''
+    )
     self.log_info(
         f'  Database Tables         : {len(self.dumped_tables)} to dump '
         f'({self.estimated_db_kb} KB), {len(self.excluded_tables)} excluded, '
-        f'{len(self.schema_only_tables_existing)} schema-only, '
-        f"plus filtered '{SETTING_DB_TABLE}'"
+        f'{len(self.schema_only_tables_existing)} schema-only'
+        f'{setting_summary}'
     )
     if self.export_instance_infra == 'true':
       self.log_info(
@@ -2527,11 +2230,9 @@ class LookerExporter:
     self.validate_cli_tools()
     self.validate_pigz()
     self.validate_mydumper()
-    self.validate_git_version()
     self.validate_python_environment()
     self.validate_kms_key()
     self.validate_filesystem_root()
-    self.validate_git_config_paths()
     self.validate_database_version()
     self.validate_looker_version()
     self.validate_master_key_kek()
@@ -2542,90 +2243,21 @@ class LookerExporter:
     self.print_validation_summary_and_confirm()
 
   # ============================================================================
-  # Database Export, Client-Side DML Updates, & Encryption
+  # Database Export & Encryption
   # ============================================================================
-  def _append_collation_statements(self, sql_file_path: str) -> None:
-    """Appends utf8mb4_general_ci ALTER TABLE statements to mysqldump output."""
-    all_exported = [*self.dumped_tables, *self.schema_only_tables_existing]
-    if not all_exported:
-      return
-    with open(sql_file_path, 'a', encoding='utf-8') as sql_file:
-      sql_file.write('\nSET FOREIGN_KEY_CHECKS=0;\n')
-      for tbl in all_exported:
-        escaped_tbl = tbl.replace('`', '``')
-        sql_file.write(
-            f'ALTER TABLE `{escaped_tbl}` CONVERT TO CHARACTER SET utf8mb4 '
-            'COLLATE utf8mb4_general_ci;\n'
-        )
-      sql_file.write('SET FOREIGN_KEY_CHECKS=1;\n')
-
-  def _append_bigint_statements(self, sql_file_path: str) -> None:
-    """Appends BIGINT(19) column width expansions for Looker Core tables."""
-    all_exported_lower = {
-        tbl.lower()
-        for tbl in (*self.dumped_tables, *self.schema_only_tables_existing)
-    }
-    if not all_exported_lower:
-      return
-    with open(sql_file_path, 'a', encoding='utf-8') as sql_file:
-      sql_file.write('\nSET FOREIGN_KEY_CHECKS=0;\n')
-      for tbl in BIGINT_PATCH_ORDER:
-        if tbl in all_exported_lower:
-          sql_file.write(f'{BIGINT_PATCH_SQL[tbl]}\n')
-      sql_file.write('SET FOREIGN_KEY_CHECKS=1;\n')
-
-  def _append_setting_statements(self, sql_file_path: str) -> None:
-    """Appends selective crypt_canary_gcm and closed_system setting updates."""
-    canary_res = self.run_mysql_query(
-        "SELECT QUOTE(`value`) FROM `setting` "
-        "WHERE `key` = 'crypt_canary_gcm' LIMIT 1;"
-    )
-    if canary_res.returncode != 0:
-      self.die(
-          f"Failed to query 'crypt_canary_gcm' from '{self.db_name}.setting'."
-      )
-    canary_quoted = (canary_res.stdout or '').strip()
-
-    closed_res = self.run_mysql_query(
-        "SELECT QUOTE(`value`) FROM `setting` "
-        "WHERE `key` = 'closed_system' LIMIT 1;"
-    )
-    if closed_res.returncode != 0:
-      self.die(
-          f"Failed to query 'closed_system' from '{self.db_name}.setting'."
-      )
-    closed_quoted = (closed_res.stdout or '').strip()
-
-    # Note: In mysqldump mode, `setting` is intentionally omitted from both
-    # `dumped_tables` and `schema_only_tables_existing` (`mysqldump --no-data`
-    # emits `DROP TABLE IF EXISTS`, which would wipe Looker Core's pre-existing
-    # `setting` rows during `LOOKER_ORIGINAL` standard imports). Use DELETE +
-    # INSERT (rather than UPDATE) because `setting.key` has no UNIQUE index and
-    # `crypt_canary_gcm` may be absent on the target instance.
-    with open(sql_file_path, 'a', encoding='utf-8') as sql_file:
-      sql_file.write(
-          "DELETE FROM `setting` WHERE `key` = 'crypt_canary_gcm';\n"
-      )
-      if canary_quoted and canary_quoted != 'NULL':
-        sql_file.write(
-            'INSERT INTO `setting` (`key`, `value`) '
-            f"VALUES ('crypt_canary_gcm', {canary_quoted});\n"
-        )
-      sql_file.write("DELETE FROM `setting` WHERE `key` = 'closed_system';\n")
-      if closed_quoted and closed_quoted != 'NULL':
-        sql_file.write(
-            'INSERT INTO `setting` (`key`, `value`) '
-            f"VALUES ('closed_system', {closed_quoted});\n"
-        )
-
   def export_database_with_mysqldump(self) -> None:
     """Dumps database using single-threaded mysqldump into staging_mysql."""
     out_sql = os.path.join(self.mysql_stage_dir, 'looker')
+    setting_summary = (
+        f", plus filtered '{self.setting_table_name}'"
+        if self.setting_table_name
+        else ''
+    )
     self.log_debug(
         f"Dumping database '{self.db_name}' with mysqldump "
         f'({len(self.dumped_tables)} data table(s), '
-        f'{len(self.schema_only_tables_existing)} schema-only table(s), '
-        f"plus filtered '{SETTING_DB_TABLE}') to '{out_sql}'..."
+        f'{len(self.schema_only_tables_existing)} schema-only table(s)'
+        f"{setting_summary}) to '{out_sql}'..."
     )
 
     dump_base_flags = [
@@ -2687,10 +2319,24 @@ class LookerExporter:
               f"from '{self.db_name}'."
           )
 
+      if self.setting_table_name:
+        rc = self._run_tracked_subprocess(
+            [
+                *dump_base_flags,
+                f'--where={SETTING_WHERE_CLAUSE}',
+                self.db_name,
+                self.setting_table_name,
+            ],
+            env=env,
+            stdout=sql_file,
+        )
+        if rc != 0:
+          self.die(
+              'mysqldump failed while exporting filtered '
+              f"'{self.setting_table_name}' table from '{self.db_name}'."
+          )
+
     normalize_mysqldump_sql_file(out_sql)
-    self._append_collation_statements(out_sql)
-    self._append_bigint_statements(out_sql)
-    self._append_setting_statements(out_sql)
 
     if self.disable_scheduled_plans == 'true':
       if any(tbl.lower() == 'scheduled_plan' for tbl in self.dumped_tables):
@@ -2736,11 +2382,16 @@ class LookerExporter:
 
   def export_database_with_mydumper(self) -> None:
     """Dumps database in parallel using mydumper + zstd into staging_mysql."""
+    setting_summary = (
+        f", plus filtered '{self.setting_table_name}'"
+        if self.setting_table_name
+        else ''
+    )
     self.log_debug(
         f"Dumping database '{self.db_name}' with mydumper "
         f'({len(self.dumped_tables)} data table(s), '
-        f'{len(self.schema_only_tables_existing)} schema-only table(s), '
-        f"plus filtered '{SETTING_DB_TABLE}') to '{self.mysql_stage_dir}'..."
+        f'{len(self.schema_only_tables_existing)} schema-only table(s)'
+        f"{setting_summary}) to '{self.mysql_stage_dir}'..."
     )
 
     where_cnf = os.path.join(self.intermediate_dir, 'mydumper_where.cnf')
@@ -2755,10 +2406,11 @@ class LookerExporter:
       # backtick-quoted [`<database>`.`<table>`] section headers.
       for tbl in SCHEMA_ONLY_DB_TABLES:
         cnf_file.write(f'[`{self.db_name}`.`{tbl}`]\nwhere = 1=0\n\n')
-      cnf_file.write(
-          f'[`{self.db_name}`.`{SETTING_DB_TABLE}`]\n'
-          f'where = {SETTING_WHERE_CLAUSE}\n\n'
-      )
+      if self.setting_table_name:
+        cnf_file.write(
+            f'[`{self.db_name}`.`{self.setting_table_name}`]\n'
+            f'where = {SETTING_WHERE_CLAUSE}\n\n'
+        )
 
     excl_list = list(EXCLUDED_DB_TABLES)
     if self.exclude_marketplace == 'true':
@@ -2869,7 +2521,7 @@ class LookerExporter:
     )
 
   # ============================================================================
-  # Filesystem Staging, Git Repository Normalization, & Encryption
+  # Filesystem Staging & Encryption
   # ============================================================================
   def _remove_symlinks_under(self, root_dir: str) -> None:
     """Recursively unlinks symbolic links inside root_dir."""
@@ -2962,351 +2614,6 @@ class LookerExporter:
           except OSError:
             pass
 
-  def _iter_staged_git_repos(self) -> list[tuple[str, bool]]:
-    """Discovers (repo_path, is_bare) across bare repos, .git dirs, & files."""
-    if not os.path.isdir(self.fs_stage_dir):
-      return []
-    bare_repos: list[tuple[str, bool]] = []
-    std_repos: list[tuple[str, bool]] = []
-    worktree_repos: list[tuple[str, bool]] = []
-
-    for root, dirs, files in os.walk(self.fs_stage_dir, followlinks=False):
-      rel_root = os.path.relpath(root, self.fs_stage_dir).replace('\\', '/')
-      rel_parts = () if rel_root == '.' else tuple(rel_root.split('/'))
-
-      if (
-          'config' in files
-          and '.git' not in rel_parts
-          and 'worktrees' not in rel_parts
-          and 'deploy_keys' not in rel_parts
-      ):
-        has_git_layout = (
-            os.path.isfile(os.path.join(root, 'HEAD'))
-            or os.path.isdir(os.path.join(root, 'objects'))
-            or os.path.isdir(os.path.join(root, 'refs'))
-        )
-        if has_git_layout:
-          bare_repos.append((root, True))
-
-      if '.git' in dirs:
-        std_repos.append((root, False))
-      if '.git' in files:
-        worktree_repos.append((root, False))
-
-    return [*bare_repos, *std_repos, *worktree_repos]
-
-  def _rewrite_staged_git_files_to(self, dst_root: str) -> None:
-    """Rewrites all staged Git and SSH metadata files to dst_root."""
-    staged_files = self._collect_git_metadata_files(
-        self.fs_stage_dir, filter_allowed_subdirs=False
-    )
-    if not staged_files:
-      return
-    self.log_debug(
-        f'Rewriting {len(staged_files)} staged Git/SSH metadata file(s) '
-        f"to target root '{dst_root}'."
-    )
-    roots = self._git_roots_to_replace()
-    for meta_file in staged_files:
-      try:
-        with open(
-            meta_file, 'r', encoding='utf-8', errors='surrogateescape'
-        ) as src_f:
-          original = src_f.read()
-        updated = transform_git_paths_text(original, dst_root, roots)
-        if updated != original:
-          with open(
-              meta_file, 'w', encoding='utf-8', errors='surrogateescape'
-          ) as dst_f:
-            dst_f.write(updated)
-      except OSError as err:
-        self.log_warn(f"Failed to rewrite Git metadata '{meta_file}': {err}")
-
-  def _get_git_config_value(self, cfg_file: str, key: str) -> str | None:
-    """Reads a single git config value or returns None if unset."""
-    res = subprocess.run(
-        ['git', 'config', '-f', cfg_file, key],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
-    if res.returncode != 0:
-      return None
-    return (res.stdout or '').rstrip('\r\n')
-
-  def _set_git_config_value(
-      self, cfg_file: str, key: str, new_val: str
-  ) -> None:
-    """Updates a single git config key in cfg_file."""
-    subprocess.run(
-        ['git', 'config', '-f', cfg_file, key, new_val],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-  def _check_and_fix_repo_config_key(
-      self, cfg_file: str, config_key: str, new_val: str, target_root: str
-  ) -> None:
-    """Normalizes config_key in cfg_file while preserving valid custom paths."""
-    orig_val = self._get_git_config_value(cfg_file, config_key)
-    if orig_val is None or orig_val == new_val:
-      return
-    clean_root = target_root.rstrip('/')
-    if clean_root and '.bak' not in orig_val:
-      preserved_prefixes = (
-          f'{clean_root}/models/',
-          f'{clean_root}/deploy_keys/',
-          f'{clean_root}/git_hooks/',
-          f'{clean_root}/bare_models/',
-      )
-      if any(prefix in orig_val for prefix in preserved_prefixes):
-        self.log_debug(
-            f"Preserving custom Git config '{cfg_file}': "
-            f"{config_key}='{orig_val}'"
-        )
-        return
-    self.log_debug(
-        f"Updating Git config '{cfg_file}': "
-        f"{config_key}='{orig_val}' -> '{new_val}'"
-    )
-    self._set_git_config_value(cfg_file, config_key, new_val)
-
-  def _fix_repo_config_for_target_root(
-      self, repo_path: str, is_bare: bool, target_root: str
-  ) -> None:
-    """Normalizes hooksPath, sshCommand, worktree, and bare origin URLs."""
-    # Linked worktrees (.git file) share their parent repository's config.
-    if os.path.isfile(os.path.join(repo_path, '.git')):
-      return
-    clean_root = target_root.rstrip('/')
-    cfg_file = (
-        os.path.join(repo_path, 'config')
-        if is_bare
-        else os.path.join(repo_path, '.git', 'config')
-    )
-    if not os.path.isfile(cfg_file):
-      return
-
-    self.log_debug(
-        f"Normalizing Git config '{cfg_file}' for repo '{repo_path}' "
-        f'(bare={is_bare}, target_root={clean_root})'
-    )
-    project_name = os.path.basename(repo_path)
-    if project_name.endswith('.git'):
-      project_name = project_name[:-4]
-
-    desired_hooks = f'{clean_root}/git_hooks/{project_name}'
-    hooks_val = self._get_git_config_value(cfg_file, 'core.hooksPath')
-    if hooks_val and 'git_hooks/' in hooks_val:
-      hooks_suffix = hooks_val.split('git_hooks/', 1)[1]
-      if hooks_suffix:
-        desired_hooks = f'{clean_root}/git_hooks/{hooks_suffix}'
-    self._check_and_fix_repo_config_key(
-        cfg_file, 'core.hooksPath', desired_hooks, clean_root
-    )
-    self._check_and_fix_repo_config_key(
-        cfg_file,
-        'core.sshCommand',
-        f'{clean_root}/deploy_keys/{project_name}/git_ssh',
-        clean_root,
-    )
-
-    worktree_val = self._get_git_config_value(cfg_file, 'core.worktree')
-    if worktree_val:
-      rel_repo = os.path.relpath(repo_path, self.fs_stage_dir)
-      new_wt = f'{clean_root}/{rel_repo}'
-      self.log_debug(
-          f"Updating Git config '{cfg_file}': "
-          f"core.worktree='{worktree_val}' -> '{new_wt}'"
-      )
-      self._set_git_config_value(cfg_file, 'core.worktree', new_wt)
-
-    origin_url = self._get_git_config_value(cfg_file, 'remote.origin.url')
-    if origin_url and 'bare_models/' in origin_url:
-      is_remote_url = origin_url.startswith(
-          ('https://', 'http://', 'ssh://', 'git://')
-      ) or bool(_SCP_STYLE_REMOTE_RE.match(origin_url))
-      if not is_remote_url:
-        bare_subpath = origin_url.split('bare_models/', 1)[1]
-        if not bare_subpath:
-          bare_subpath = f'{project_name}.git'
-          plain_bare = os.path.join(
-              self.fs_stage_dir, 'bare_models', project_name
-          )
-          dotgit_bare = f'{plain_bare}.git'
-          if os.path.isdir(plain_bare) and not os.path.isdir(dotgit_bare):
-            bare_subpath = project_name
-        self._check_and_fix_repo_config_key(
-            cfg_file,
-            'remote.origin.url',
-            f'{clean_root}/bare_models/{bare_subpath}',
-            clean_root,
-        )
-
-  def _normalize_git_stage_phase_a(self) -> None:
-    """Relocates staged Git paths into fs_stage_dir and repairs worktrees."""
-    self.log_debug(
-        'Phase A: Relocating Git paths into staging directory '
-        f"('{self.fs_stage_dir}') and pruning unshipped worktrees..."
-    )
-    self._rewrite_staged_git_files_to(self.fs_stage_dir)
-
-    for rel_path in sorted(self.unrewritable_git_rel_paths):
-      staged_target = os.path.join(self.fs_stage_dir, rel_path)
-      norm_rel = rel_path.replace('\\', '/')
-      if (
-          '/worktrees/' in norm_rel
-          and norm_rel.endswith('/gitdir')
-          and os.path.isfile(staged_target)
-      ):
-        self.log_debug(
-            f"Pruning unrewritable worktree registry entry '{staged_target}'"
-        )
-        shutil.rmtree(os.path.dirname(staged_target), ignore_errors=True)
-      elif norm_rel.endswith('/.git') and os.path.isfile(staged_target):
-        self.log_debug(
-            f"Pruning unrewritable .git pointer file '{staged_target}'"
-        )
-        try:
-          os.remove(staged_target)
-        except OSError:
-          pass
-
-    repos = self._iter_staged_git_repos()
-    wt_dirs = [
-        repo
-        for repo, is_bare in repos
-        if not is_bare and os.path.isfile(os.path.join(repo, '.git'))
-    ]
-    for repo, is_bare in repos:
-      if is_bare or os.path.isdir(os.path.join(repo, '.git')):
-        git_dir = repo if is_bare else os.path.join(repo, '.git')
-        for sub_dir in (
-            'refs/heads',
-            'refs/tags',
-            'objects/info',
-            'objects/pack',
-        ):
-          sub_path = os.path.join(git_dir, sub_dir)
-          if not os.path.exists(sub_path):
-            os.makedirs(sub_path, exist_ok=True)
-        head_file = os.path.join(git_dir, 'HEAD')
-        if not os.path.isfile(head_file) or os.path.getsize(head_file) == 0:
-          with open(head_file, 'w', encoding='utf-8') as hf:
-            hf.write('ref: refs/heads/master\n')
-
-        repair_cmd = ['git', '-C', repo, 'worktree', 'repair', *wt_dirs]
-        subprocess.run(
-            repair_cmd,
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        subprocess.run(
-            ['git', '-C', repo, 'worktree', 'prune', '--expire=now'],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-      self._fix_repo_config_for_target_root(repo, is_bare, self.fs_stage_dir)
-
-  def _verify_staged_git_checkpoint(self) -> None:
-    """Checks staged Git metadata has no residual source paths or bad HEAD."""
-    self.log_debug(
-        'Checkpoint: Verifying staged Git integrity in '
-        f"'{self.fs_stage_dir}'..."
-    )
-    src_prefix = f'{self.on_prem_real_path.rstrip("/")}/'
-    for meta_file in self._collect_git_metadata_files(
-        self.fs_stage_dir, filter_allowed_subdirs=False
-    ):
-      try:
-        with open(
-            meta_file, 'r', encoding='utf-8', errors='surrogateescape'
-        ) as mf:
-          if src_prefix in mf.read():
-            self.log_warn(
-                f"Residual source path detected in '{meta_file}' "
-                'after Phase A normalization.'
-            )
-      except OSError:
-        pass
-
-    for repo, is_bare in self._iter_staged_git_repos():
-      if is_bare:
-        continue
-      head_check = subprocess.run(
-          ['git', '-C', repo, 'rev-parse', '--verify', 'HEAD'],
-          check=False,
-          stdout=subprocess.DEVNULL,
-          stderr=subprocess.DEVNULL,
-      )
-      if head_check.returncode == 0:
-        obj_check = subprocess.run(
-            ['git', '-C', repo, 'rev-list', '--objects', '-1', 'HEAD'],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if obj_check.returncode != 0:
-          self.log_warn(
-              f"Staged repository '{repo}' failed object connectivity check."
-          )
-        else:
-          self.log_debug(
-              f"Verified staged Git object connectivity for '{repo}'."
-          )
-
-  def _relocate_git_stage_to_core_phase_b(self) -> None:
-    """Relocates staged Git paths from fs_stage_dir to Looker Core root."""
-    self.log_debug(
-        f"Phase B: Relocating staged Git paths from '{self.fs_stage_dir}' "
-        f"to '{TARGET_LOOKER_CORE_DIR}'..."
-    )
-    self._rewrite_staged_git_files_to(TARGET_LOOKER_CORE_DIR)
-    for repo, is_bare in self._iter_staged_git_repos():
-      self._fix_repo_config_for_target_root(
-          repo, is_bare, TARGET_LOOKER_CORE_DIR
-      )
-
-  def _restore_deploy_keys(self) -> None:
-    """Promotes deploy_keys/*/id_rsa.bak to id_rsa and removes .bak copies."""
-    deploy_keys_dir = os.path.join(self.fs_stage_dir, 'deploy_keys')
-    if not os.path.isdir(deploy_keys_dir):
-      return
-    self.log_debug(
-        'Restoring missing id_rsa files from id_rsa.bak in deploy_keys...'
-    )
-    for root, _, files in os.walk(deploy_keys_dir, followlinks=False):
-      if 'id_rsa.bak' not in files:
-        continue
-      bak_file = os.path.join(root, 'id_rsa.bak')
-      id_rsa_file = os.path.join(root, 'id_rsa')
-      if not os.path.isfile(id_rsa_file):
-        self.log_debug(f"Promoting '{bak_file}' -> '{id_rsa_file}'")
-        try:
-          shutil.copy2(bak_file, id_rsa_file)
-          os.chmod(id_rsa_file, 0o600)
-        except OSError:
-          pass
-      try:
-        os.remove(bak_file)
-      except OSError:
-        pass
-
-  def normalize_git_repositories(self) -> None:
-    """Runs Phase A, checkpoint, Phase B, and deploy_keys Git normalization."""
-    self.log_debug(
-        f"Normalizing Git repository configurations in '{self.fs_stage_dir}'..."
-    )
-    self._normalize_git_stage_phase_a()
-    self._verify_staged_git_checkpoint()
-    self._relocate_git_stage_to_core_phase_b()
-    self._restore_deploy_keys()
-    self.log_debug('Git repository normalization complete.')
-
   def package_filesystem(self) -> None:
     """Packages and Tink-encrypts the staged Looker filesystem archive."""
     out_data = os.path.join(self.final_artifacts_dir, FS_DATA_FILE)
@@ -3325,14 +2632,11 @@ class LookerExporter:
     )
 
   def export_filesystem(self) -> None:
-    """Stages, prunes, normalizes Git repos, and encrypts the filesystem."""
+    """Stages, prunes, and encrypts the Looker filesystem."""
     self.fs_export_start_dt = datetime.datetime.now(datetime.timezone.utc)
-    self.log_info(
-        'Exporting, normalizing, and encrypting Looker filesystem...'
-    )
+    self.log_info('Exporting and encrypting Looker filesystem...')
     self.stage_filesystem()
     self.prune_staging_filesystem()
-    self.normalize_git_repositories()
     self.exported_fs_bytes = self._calculate_dir_size_bytes(self.fs_stage_dir)
     self.package_filesystem()
     self.fs_export_end_dt = datetime.datetime.now(datetime.timezone.utc)
@@ -3491,7 +2795,7 @@ class LookerExporter:
             'cmek': clean_kms_key,
         },
         'looker_encryption_key': encrypted_master_key,
-        'source': 'LOOKER_ORIGINAL',
+        'source': 'LOOKER_SELF_HOSTED',
         'file_paths': file_paths,
         'exportTime': export_time_us,
         'exportMetrics': self._build_export_metrics_payload(now_dt),
