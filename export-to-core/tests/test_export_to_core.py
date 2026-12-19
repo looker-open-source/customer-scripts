@@ -189,7 +189,7 @@ def _load_module_with_stubs(
 
 
 class LookerExportUnitTest(unittest.TestCase):
-  """Unit tests for cryptographic, SQL, Git, and preflight helpers."""
+  """Unit tests for cryptographic, SQL, and preflight helpers."""
 
   @classmethod
   def setUpClass(cls):
@@ -245,10 +245,10 @@ class LookerExportUnitTest(unittest.TestCase):
       self.assertEqual(exporter.preflight_fail_count, 1)
 
   def test_check_min_version(self):
-    ok, ver = self.exp.check_min_version('git version 2.43.0', '2.36.0')
+    ok, ver = self.exp.check_min_version('mydumper v1.0.11-1', '0.16.0')
     self.assertTrue(ok)
-    self.assertEqual(ver, '2.43.0')
-    ok_low, _ = self.exp.check_min_version('git version 2.25.1', '2.36.0')
+    self.assertEqual(ver, '1.0.11')
+    ok_low, _ = self.exp.check_min_version('mydumper v0.10.0', '0.16.0')
     self.assertFalse(ok_low)
 
   def test_stream_encrypt_writes_handle_and_ciphertext(self):
@@ -348,50 +348,93 @@ class LookerExportUnitTest(unittest.TestCase):
         exporter.validate_free_diskspace()
       self.assertEqual(exporter.preflight_warn_count, 1)
 
-  def test_append_setting_statements_uses_delete_and_insert_or_delete_only(
-      self,
-  ):
+  def test_validate_cli_tools_does_not_require_git(self):
     with tempfile.TemporaryDirectory() as tmpdir:
-      exporter = self.exp.LookerExporter(backup_arg=tmpdir)
-      sql_non_null = os.path.join(tmpdir, 'non_null.sql')
-      with mock.patch.object(
-          exporter,
-          'run_mysql_query',
-          side_effect=[
-              subprocess.CompletedProcess([], 0, stdout="'enc_canary'\n"),
-              subprocess.CompletedProcess([], 0, stdout="'true'\n"),
-          ],
+      for use_mydumper, present_tools in (
+          ('false', {'mysql', 'tar', 'mysqldump'}),
+          ('true', {'mysql', 'tar', 'mydumper', 'zstd'}),
       ):
-        exporter._append_setting_statements(sql_non_null)
-      with open(sql_non_null, encoding='utf-8') as fh:
-        non_null_text = fh.read()
-      self.assertEqual(
-          non_null_text,
-          "DELETE FROM `setting` WHERE `key` = 'crypt_canary_gcm';\n"
-          'INSERT INTO `setting` (`key`, `value`) '
-          "VALUES ('crypt_canary_gcm', 'enc_canary');\n"
-          "DELETE FROM `setting` WHERE `key` = 'closed_system';\n"
-          'INSERT INTO `setting` (`key`, `value`) '
-          "VALUES ('closed_system', 'true');\n",
-      )
+        exp = self.exp.LookerExporter(backup_arg=tmpdir)
+        exp.use_mydumper = use_mydumper
+        which_fn = lambda b, tools=present_tools: (
+            f'/usr/bin/{b}' if b in tools else None
+        )
+        with mock.patch.object(shutil, 'which', side_effect=which_fn):
+          exp.validate_cli_tools()
+        self.assertEqual(exp.preflight_pass_count, 1)
+        self.assertEqual(exp.preflight_fail_count, 0)
 
-      sql_null = os.path.join(tmpdir, 'null.sql')
-      with mock.patch.object(
-          exporter,
-          'run_mysql_query',
-          side_effect=[
-              subprocess.CompletedProcess([], 0, stdout='NULL\n'),
-              subprocess.CompletedProcess([], 0, stdout='\n'),
-          ],
+  def test_absent_setting_table_skips_setting_filter_and_log(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      # 1. mysqldump path
+      exp_dump = self.exp.LookerExporter(backup_arg=os.path.join(tmpdir, 'b1'))
+      exp_dump.db_name = 'looker'
+      exp_dump.dumped_tables = ['event']
+      exp_dump.setting_table_name = ''
+      os.makedirs(exp_dump.mysql_stage_dir, exist_ok=True)
+      dump_cmds: list[list[str]] = []
+
+      def _fake_dump_subproc(cmd, **_kwargs):
+        dump_cmds.append(list(cmd))
+        return 0
+
+      with (
+          mock.patch.object(
+              subprocess,
+              'run',
+              return_value=subprocess.CompletedProcess(
+                  ['mysqldump', '--help'], 0, stdout=''
+              ),
+          ),
+          mock.patch.object(
+              exp_dump, '_run_tracked_subprocess', side_effect=_fake_dump_subproc
+          ),
+          mock.patch.object(exp_dump, 'log_debug') as mock_dump_debug,
       ):
-        exporter._append_setting_statements(sql_null)
-      with open(sql_null, encoding='utf-8') as fh:
-        null_text = fh.read()
-      self.assertEqual(
-          null_text,
-          "DELETE FROM `setting` WHERE `key` = 'crypt_canary_gcm';\n"
-          "DELETE FROM `setting` WHERE `key` = 'closed_system';\n",
-      )
+        exp_dump.export_database_with_mysqldump()
+      self.assertEqual(len(dump_cmds), 1)
+      self.assertFalse(any(a.startswith('--where=') for a in dump_cmds[0]))
+      dump_debug_msgs = [c.args[0] for c in mock_dump_debug.call_args_list]
+      self.assertFalse(any('plus filtered' in m for m in dump_debug_msgs))
+
+      # 2. mydumper path
+      exp_myd = self.exp.LookerExporter(backup_arg=os.path.join(tmpdir, 'b2'))
+      exp_myd.db_name = 'looker'
+      exp_myd.dumped_tables = ['event']
+      exp_myd.setting_table_name = ''
+      os.makedirs(exp_myd.mysql_stage_dir, exist_ok=True)
+      captured_cnf: list[str] = []
+
+      def _fake_myd_subproc(cmd, **_kwargs):
+        cnf_arg = [a for a in cmd if a.startswith('--defaults-extra-file=')][0]
+        with open(cnf_arg.split('=', 1)[1], encoding='utf-8') as cf:
+          captured_cnf.append(cf.read())
+        return 0
+
+      with (
+          mock.patch.object(
+              exp_myd, '_run_tracked_subprocess', side_effect=_fake_myd_subproc
+          ),
+          mock.patch.object(exp_myd, '_normalize_mydumper_schema_files'),
+          mock.patch.object(exp_myd, 'log_debug') as mock_myd_debug,
+      ):
+        exp_myd.export_database_with_mydumper()
+      self.assertEqual(len(captured_cnf), 1)
+      self.assertNotIn('[`looker`.`setting`]', captured_cnf[0])
+      myd_debug_msgs = [c.args[0] for c in mock_myd_debug.call_args_list]
+      self.assertFalse(any('plus filtered' in m for m in myd_debug_msgs))
+
+      # 3. Validation summary log
+      exp_sum = self.exp.LookerExporter(backup_arg=os.path.join(tmpdir, 'b3'))
+      exp_sum.dumped_tables = ['event']
+      exp_sum.setting_table_name = ''
+      exp_sum.auto_confirm = 'true'
+      exp_sum.preflight_fail_count = 0
+      exp_sum.preflight_warn_count = 0
+      with mock.patch.object(exp_sum, 'log_info') as mock_sum_info:
+        exp_sum.print_validation_summary_and_confirm()
+      sum_info_msgs = [c.args[0] for c in mock_sum_info.call_args_list]
+      self.assertFalse(any('plus filtered' in m for m in sum_info_msgs))
 
   def test_validate_pigz_flags_threads_and_fallback(self):
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -803,18 +846,23 @@ class LookerExportIntegrationTest(unittest.TestCase):
             repo_dir,
             'config',
             'core.sshCommand',
-            f'ssh -i {onprem}/deploy_keys/sales/id_rsa.bak',
+            f'{onprem}/deploy_keys/sales/git_ssh',
         ],
         check=True,
     )
-    key_bak = os.path.join(onprem, 'deploy_keys', 'sales', 'id_rsa.bak')
-    with open(key_bak, 'w', encoding='utf-8') as f:
+    key_rsa = os.path.join(onprem, 'deploy_keys', 'sales', 'id_rsa')
+    with open(key_rsa, 'w', encoding='utf-8') as f:
       f.write('FAKE_PRIVATE_KEY\n')
     git_ssh = os.path.join(onprem, 'deploy_keys', 'sales', 'git_ssh')
     with open(git_ssh, 'w', encoding='utf-8') as f:
       f.write(
-          f'#!/bin/sh\nexec ssh -i {onprem}/deploy_keys/sales/id_rsa.bak "$@"\n'
+          '#!/bin/sh\n'
+          f'exec ssh -o IdentityFile={onprem}/deploy_keys/sales/id_rsa "$@"\n'
       )
+    with open(
+        os.path.join(repo_dir, '.git', 'index.lock'), 'w', encoding='utf-8'
+    ) as f:
+      f.write('')
 
     bin_dir = os.path.join(tmpdir, 'fake_bin')
     os.makedirs(bin_dir)
@@ -972,10 +1020,6 @@ class LookerExportIntegrationTest(unittest.TestCase):
           '    ("setting", 4096),\n'
           '  ]:\n'
           '    print(f"{row[0]}\\t{row[1]}")\n'
-          'elif "crypt_canary_gcm" in query:\n'
-          '  print("\'canary_cipher_val\'")\n'
-          'elif "closed_system" in query:\n'
-          '  print("\'true\'")\n'
           'elif "`node`" in query:\n'
           '  print("3")\n'
       )
@@ -985,18 +1029,44 @@ class LookerExportIntegrationTest(unittest.TestCase):
     with open(fake_mysqldump, 'w', encoding='utf-8') as f:
       f.write(
           '#!/usr/bin/env python3\n'
-          'import sys\n'
+          'import json, os, sys\n'
           'args = sys.argv[1:]\n'
           'if "--help" in args:\n'
           '  print("--ssl-mode --set-gtid-purged")\n'
           '  sys.exit(0)\n'
+          f'calls_path = os.path.join({state_dir!r}, "mysqldump_calls.json")\n'
+          'calls = []\n'
+          'if os.path.isfile(calls_path):\n'
+          '  with open(calls_path, "r") as cf:\n'
+          '    calls = json.load(cf)\n'
+          'calls.append(args)\n'
+          'with open(calls_path, "w") as cf:\n'
+          '  json.dump(calls, cf)\n'
           'no_data = "--no-data" in args\n'
-          'print("/*M!999999\\\\- enable the sandbox mode */")\n'
+          'where_vals = [\n'
+          '    a.split("=", 1)[1] for a in args if a.startswith("--where=")\n'
+          ']\n'
+          'print("/*M!999999\\\\- enable the sandbox mode */ ")\n'
           'for t in [a for a in args if not a.startswith("-")][1:]:\n'
-          '  print(f"CREATE TABLE `{t}` (`id` bigint NOT NULL) ENGINE=InnoDB '
-          'DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;")\n'
-          '  if not no_data:\n'
-          '    print(f"INSERT INTO `{t}` VALUES (1);")\n'
+          '  if t == "setting" and where_vals:\n'
+          '    print(f"-- WHERE: {where_vals[0]}")\n'
+          '    print(\n'
+          '        "CREATE TABLE `setting` (`key` varchar(255), `value` text) "\n'
+          '        "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 "\n'
+          '        "COLLATE=utf8mb4_uca1400_ai_ci;"\n'
+          '    )\n'
+          '    print(\n'
+          '        "INSERT INTO `setting` VALUES "\n'
+          '        "(\'crypt_canary_gcm\', \'canary_cipher_val\'), "\n'
+          '        "(\'closed_system\', \'true\');"\n'
+          '    )\n'
+          '  else:\n'
+          '    print(\n'
+          '        f"CREATE TABLE `{t}` (`id` bigint NOT NULL) ENGINE=InnoDB "\n'
+          '        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;"\n'
+          '    )\n'
+          '    if not no_data:\n'
+          '      print(f"INSERT INTO `{t}` VALUES (1);")\n'
       )
     os.chmod(fake_mysqldump, 0o700)
 
@@ -1067,7 +1137,7 @@ class LookerExportIntegrationTest(unittest.TestCase):
         'state_dir': state_dir,
     }
 
-  def test_mysqldump_export_normalizes_sql_and_git_and_path_aliases(self):
+  def test_mysqldump_export_self_hosted_without_client_dml_or_git_fixes(self):
     with tempfile.TemporaryDirectory() as tmpdir:
       fx = self._create_hermetic_fixture(tmpdir)
       backup_dir = os.path.join(tmpdir, 'backup_mysqldump')
@@ -1121,7 +1191,7 @@ class LookerExportIntegrationTest(unittest.TestCase):
           os.path.join(final_dir, 'metadata.json'), encoding='utf-8'
       ) as mf:
         meta = json.load(mf)
-      self.assertEqual(meta['source'], 'LOOKER_ORIGINAL')
+      self.assertEqual(meta['source'], 'LOOKER_SELF_HOSTED')
       self.assertEqual(meta['looker_version'], '26.4.0')
       self.assertEqual(
           meta['export_encryption_key']['cmek'],
@@ -1139,6 +1209,33 @@ class LookerExportIntegrationTest(unittest.TestCase):
       self.assertNotIn('instanceInfra', meta)
       self.assertNotIn('componentConfigs', meta)
 
+      with open(
+          os.path.join(fx['state_dir'], 'mysqldump_calls.json'),
+          encoding='utf-8',
+      ) as cf:
+        mysqldump_calls = json.load(cf)
+      self.assertEqual(len(mysqldump_calls), 3)
+      base_call, schema_call, setting_call = mysqldump_calls
+      self.assertNotIn('--no-data', base_call)
+      self.assertFalse(any(a.startswith('--where=') for a in base_call))
+      self.assertEqual(
+          [a for a in base_call if not a.startswith('-')],
+          ['looker', 'event', 'history', 'query_metrics', 'scheduled_plan'],
+      )
+      self.assertIn('--no-data', schema_call)
+      self.assertEqual(
+          [a for a in schema_call if not a.startswith('-')],
+          ['looker', 'oauth_user_state'],
+      )
+      self.assertIn(
+          "--where=`key` IN ('crypt_canary_gcm', 'closed_system')",
+          setting_call,
+      )
+      self.assertEqual(
+          [a for a in setting_call if not a.startswith('-')],
+          ['looker', 'setting'],
+      )
+
       with tarfile.open(os.path.join(final_dir, 'mysql-data'), 'r:gz') as tf:
         self.assertEqual(tf.getnames(), ['looker'])
         extracted = tf.extractfile('looker')
@@ -1147,29 +1244,14 @@ class LookerExportIntegrationTest(unittest.TestCase):
       self.assertNotIn('utf8mb4_uca1400_ai_ci', sql_content)
       self.assertNotIn('enable the sandbox mode', sql_content)
       self.assertNotIn('cache_index', sql_content)
-      self.assertIn(
-          'ALTER TABLE `event` CONVERT TO CHARACTER SET utf8mb4 '
-          'COLLATE utf8mb4_general_ci;',
-          sql_content,
-      )
-      self.assertIn(
-          'ALTER TABLE `event` MODIFY `id` BIGINT(19) NOT NULL AUTO_INCREMENT;',
-          sql_content,
-      )
-      self.assertNotIn('CREATE TABLE `setting`', sql_content)
-      self.assertIn(
-          "DELETE FROM `setting` WHERE `key` = 'crypt_canary_gcm';",
-          sql_content,
-      )
-      self.assertIn(
-          "INSERT INTO `setting` (`key`, `value`) VALUES ('crypt_canary_gcm',"
-          " 'canary_cipher_val');",
-          sql_content,
-      )
-      self.assertIn(
-          "INSERT INTO `setting` (`key`, `value`) VALUES ('closed_system'",
-          sql_content,
-      )
+      self.assertNotIn('CONVERT TO CHARACTER SET', sql_content)
+      self.assertNotIn('MODIFY `id` BIGINT(19)', sql_content)
+      self.assertNotIn('DELETE FROM `setting`', sql_content)
+      self.assertIn('CREATE TABLE `oauth_user_state`', sql_content)
+      self.assertNotIn('INSERT INTO `oauth_user_state`', sql_content)
+      self.assertIn('CREATE TABLE `setting`', sql_content)
+      self.assertIn('crypt_canary_gcm', sql_content)
+      self.assertIn('closed_system', sql_content)
       self.assertIn(
           'UPDATE `scheduled_plan` SET `enabled` = FALSE;', sql_content
       )
@@ -1192,12 +1274,10 @@ class LookerExportIntegrationTest(unittest.TestCase):
       ssh_cmd = subprocess.check_output(
           ['git', 'config', '-f', cfg_path, 'core.sshCommand'], text=True
       ).strip()
-      self.assertEqual(hooks_path, '/looker_data/modelshare/git_hooks/sales')
+      self.assertEqual(hooks_path, '/dev/null')
+      self.assertEqual(origin_url, '../../bare_models/sales.git')
       self.assertEqual(
-          origin_url, '/looker_data/modelshare/bare_models/sales.git'
-      )
-      self.assertEqual(
-          ssh_cmd, 'ssh -i /looker_data/modelshare/deploy_keys/sales/id_rsa'
+          ssh_cmd, f"{fx['onprem']}/deploy_keys/sales/git_ssh"
       )
       with open(
           os.path.join(
@@ -1207,9 +1287,9 @@ class LookerExportIntegrationTest(unittest.TestCase):
       ) as gs_file:
         git_ssh_text = gs_file.read()
       self.assertIn(
-          '/looker_data/modelshare/deploy_keys/sales/id_rsa', git_ssh_text
+          f"{fx['onprem']}/deploy_keys/sales/id_rsa", git_ssh_text
       )
-      self.assertNotIn('id_rsa.bak', git_ssh_text)
+      self.assertNotIn('/looker_data/modelshare', git_ssh_text)
       self.assertTrue(
           os.path.isfile(
               os.path.join(
@@ -1220,7 +1300,7 @@ class LookerExportIntegrationTest(unittest.TestCase):
       self.assertFalse(
           os.path.exists(
               os.path.join(
-                  extract_fs, 'modelshare', 'deploy_keys', 'sales', 'id_rsa.bak'
+                  extract_fs, 'modelshare', 'models', 'sales', '.git', 'index.lock'
               )
           )
       )
@@ -1283,6 +1363,12 @@ class LookerExportIntegrationTest(unittest.TestCase):
       )
 
       final_dir = os.path.join(backup_dir, 'final_artifacts')
+      with open(
+          os.path.join(final_dir, 'metadata.json'), encoding='utf-8'
+      ) as mf:
+        meta = json.load(mf)
+      self.assertEqual(meta['source'], 'LOOKER_SELF_HOSTED')
+
       extract_mysql = os.path.join(tmpdir, 'extracted_mysql')
       with tarfile.open(os.path.join(final_dir, 'mysql-data'), 'r:gz') as tf:
         if sys.version_info >= (3, 12):
